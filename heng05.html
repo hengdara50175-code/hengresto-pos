@@ -6,6 +6,8 @@
     <title>RM HENG RESTO - POS System</title>
     <!-- Tailwind CSS CDN -->
     <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Supabase CDN (for multi-device realtime sync) -->
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
     <script>
         tailwind.config = {
             darkMode: 'class',
@@ -21,8 +23,17 @@
     <!-- Google Fonts for Khmer -->
     <link href="https://fonts.googleapis.com/css2?family=Kantumruy+Pro:wght@300;400;600;700&display=swap" rel="stylesheet">
     <style>
+        :root {
+            --receipt-width: 72mm; /* 72mm fits most 80mm thermal printers */
+            --receipt-cut-space: 14mm; /* extra tail space for manual/auto cut */
+        }
+
         body {
             font-family: 'Kantumruy Pro', sans-serif;
+        }
+        @page {
+            size: auto;
+            margin: 3mm;
         }
         @media print {
             body * {
@@ -32,10 +43,15 @@
                 visibility: visible;
             }
             #print-receipt-area {
+                display: block !important;
                 position: absolute;
                 left: 0;
                 top: 0;
-                width: 80mm;
+                width: var(--receipt-width);
+                margin: 0;
+                background: white !important;
+                color: black !important;
+                padding-bottom: var(--receipt-cut-space);
             }
             .no-print {
                 display: none !important;
@@ -61,6 +77,9 @@
             </div>
 
             <div class="flex items-center space-x-3">
+                <span id="sync-status" class="hidden sm:inline-flex px-2.5 py-1 rounded-lg text-[10px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-500">
+                    Local
+                </span>
                 <!-- Language Toggle -->
                 <button onclick="toggleLanguage()" id="lang-btn" class="px-3 py-1.5 rounded-lg text-xs font-bold border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 text-amber-600 dark:text-amber-400 hover:bg-slate-200 dark:hover:bg-slate-700 transition-all">
                     🌐 ភាសាខ្មែរ (រៀល ៛)
@@ -582,37 +601,74 @@
         let expenses = [];
         let cart = [];
 
-        // Seed initialization
-        function initApp() {
-            // Theme Setup
-            if (localStorage.getItem('rm_theme')) {
-                currentTheme = localStorage.getItem('rm_theme');
-            }
-            applyTheme();
+        // Local storage keys
+        const LOCAL_KEYS = {
+            theme: 'rm_theme',
+            lang: 'rm_lang',
+            menu: 'rm_menu_items',
+            sales: 'rm_sales_items',
+            expenses: 'rm_expenses_items'
+        };
 
-            // Language Setup
-            if (localStorage.getItem('rm_lang')) {
-                currentLang = localStorage.getItem('rm_lang');
-            }
-            applyLanguage();
+        // Supabase config:
+        // 1) Create table `rm_pos_sync` with columns:
+        //    store_id text primary key, menu_items jsonb, sales_items jsonb, expense_items jsonb, updated_at timestamptz
+        // 2) Put your project URL + anon key below.
+        const CLOUD_SYNC_CONFIG = {
+            supabaseUrl: 'https://cieiyeaendzkljfyrlqx.supabase.co',
+            supabaseAnonKey: 'sb_publishable_IdV_G8wR0-U1ScMyYMp-_g_JAu2-P8a',
+            tableName: 'rm_pos_sync',
+            storeId: 'main-store'
+        };
 
-            // Load Menu from Storage or Seed Defaults
-            const localMenu = localStorage.getItem('rm_menu_items');
+        let supabaseClient = null;
+        let isCloudSyncEnabled = false;
+        let isApplyingRemoteState = false;
+        let latestCloudUpdatedAt = 0;
+        let cloudChannel = null;
+        let cloudPollingTimer = null;
+
+        function setSyncStatus(label, tone = 'local') {
+            const badge = document.getElementById('sync-status');
+            if (!badge) return;
+            badge.textContent = label;
+            badge.className = 'hidden sm:inline-flex px-2.5 py-1 rounded-lg text-[10px] font-bold';
+
+            if (tone === 'live') {
+                badge.classList.add('bg-emerald-500/15', 'text-emerald-500');
+            } else if (tone === 'warn') {
+                badge.classList.add('bg-amber-500/15', 'text-amber-500');
+            } else if (tone === 'error') {
+                badge.classList.add('bg-rose-500/15', 'text-rose-500');
+            } else {
+                badge.classList.add('bg-slate-100', 'dark:bg-slate-800', 'text-slate-500');
+            }
+        }
+
+        function persistLocalData() {
+            localStorage.setItem(LOCAL_KEYS.menu, JSON.stringify(menuItems));
+            localStorage.setItem(LOCAL_KEYS.sales, JSON.stringify(sales));
+            localStorage.setItem(LOCAL_KEYS.expenses, JSON.stringify(expenses));
+        }
+
+        function loadLocalData() {
+            const localMenu = localStorage.getItem(LOCAL_KEYS.menu);
             if (localMenu) {
                 menuItems = JSON.parse(localMenu);
             } else {
                 menuItems = [...defaultMenuSeed];
-                localStorage.setItem('rm_menu_items', JSON.stringify(menuItems));
             }
 
-            // Load Sales & Expenses
-            const localSales = localStorage.getItem('rm_sales_items');
-            if (localSales) sales = JSON.parse(localSales);
+            const localSales = localStorage.getItem(LOCAL_KEYS.sales);
+            sales = localSales ? JSON.parse(localSales) : [];
 
-            const localExpenses = localStorage.getItem('rm_expenses_items');
-            if (localExpenses) expenses = JSON.parse(localExpenses);
+            const localExpenses = localStorage.getItem(LOCAL_KEYS.expenses);
+            expenses = localExpenses ? JSON.parse(localExpenses) : [];
 
-            // Initial UI Renders
+            persistLocalData();
+        }
+
+        function renderAllData() {
             renderFoodGrid();
             renderCartList();
             renderKitchenGrid();
@@ -620,6 +676,170 @@
             renderReports();
             renderExpensesTable();
             renderMenuGrid();
+        }
+
+        function isCloudConfigured() {
+            return Boolean(
+                CLOUD_SYNC_CONFIG.supabaseUrl &&
+                CLOUD_SYNC_CONFIG.supabaseAnonKey &&
+                window.supabase &&
+                typeof window.supabase.createClient === 'function'
+            );
+        }
+
+        function applyRemoteState(row) {
+            isApplyingRemoteState = true;
+
+            menuItems = Array.isArray(row.menu_items) && row.menu_items.length > 0 ? row.menu_items : [...defaultMenuSeed];
+            sales = Array.isArray(row.sales_items) ? row.sales_items : [];
+            expenses = Array.isArray(row.expense_items) ? row.expense_items : [];
+
+            latestCloudUpdatedAt = row.updated_at ? new Date(row.updated_at).getTime() || 0 : Date.now();
+            persistLocalData();
+            renderAllData();
+
+            isApplyingRemoteState = false;
+        }
+
+        async function writeCloudState() {
+            if (!isCloudSyncEnabled || isApplyingRemoteState) return;
+
+            const payload = {
+                store_id: CLOUD_SYNC_CONFIG.storeId,
+                menu_items: menuItems,
+                sales_items: sales,
+                expense_items: expenses,
+                updated_at: new Date().toISOString()
+            };
+
+            const { error } = await supabaseClient
+                .from(CLOUD_SYNC_CONFIG.tableName)
+                .upsert(payload, { onConflict: 'store_id' });
+
+            if (error) {
+                throw error;
+            }
+
+            latestCloudUpdatedAt = new Date(payload.updated_at).getTime();
+        }
+
+        function persistAndSyncData() {
+            persistLocalData();
+            if (isCloudSyncEnabled) {
+                writeCloudState().catch(() => {
+                    setSyncStatus('Cloud Error', 'error');
+                });
+            }
+        }
+
+        function subscribeCloudChanges() {
+            if (!supabaseClient) return;
+
+            if (cloudChannel) {
+                supabaseClient.removeChannel(cloudChannel);
+            }
+
+            cloudChannel = supabaseClient
+                .channel(`rm-sync-${CLOUD_SYNC_CONFIG.storeId}`)
+                .on(
+                    'postgres_changes',
+                    {
+                        event: '*',
+                        schema: 'public',
+                        table: CLOUD_SYNC_CONFIG.tableName,
+                        filter: `store_id=eq.${CLOUD_SYNC_CONFIG.storeId}`
+                    },
+                    (payload) => {
+                        if (!payload || !payload.new) return;
+                        const incomingTs = payload.new.updated_at ? new Date(payload.new.updated_at).getTime() || 0 : 0;
+                        if (incomingTs > latestCloudUpdatedAt) {
+                            applyRemoteState(payload.new);
+                        }
+                    }
+                )
+                .subscribe();
+        }
+
+        async function loadCloudState(forceApply = false) {
+            const { data, error } = await supabaseClient
+                .from(CLOUD_SYNC_CONFIG.tableName)
+                .select('store_id,menu_items,sales_items,expense_items,updated_at')
+                .eq('store_id', CLOUD_SYNC_CONFIG.storeId)
+                .maybeSingle();
+
+            if (error) {
+                throw error;
+            }
+
+            if (data) {
+                const incomingTs = data.updated_at ? new Date(data.updated_at).getTime() || 0 : 0;
+                if (forceApply || incomingTs > latestCloudUpdatedAt) {
+                    applyRemoteState(data);
+                }
+            } else {
+                await writeCloudState();
+            }
+        }
+
+        function startCloudPolling() {
+            if (cloudPollingTimer) {
+                clearInterval(cloudPollingTimer);
+            }
+            cloudPollingTimer = setInterval(() => {
+                if (!isCloudSyncEnabled) return;
+                loadCloudState(false).catch(() => {
+                    setSyncStatus('Cloud Error', 'error');
+                });
+            }, 4000);
+        }
+
+        async function initializeCloudSync() {
+            if (!isCloudConfigured()) {
+                setSyncStatus('Local', 'local');
+                return;
+            }
+
+            try {
+                setSyncStatus('Connecting...', 'warn');
+                supabaseClient = window.supabase.createClient(
+                    CLOUD_SYNC_CONFIG.supabaseUrl,
+                    CLOUD_SYNC_CONFIG.supabaseAnonKey
+                );
+                isCloudSyncEnabled = true;
+                await loadCloudState(true);
+                subscribeCloudChanges();
+                startCloudPolling();
+                setSyncStatus('Cloud Live', 'live');
+            } catch (err) {
+                isCloudSyncEnabled = false;
+                setSyncStatus('Cloud Error', 'error');
+            }
+        }
+
+        // Seed initialization
+        async function initApp() {
+            // Theme Setup
+            if (localStorage.getItem(LOCAL_KEYS.theme)) {
+                currentTheme = localStorage.getItem(LOCAL_KEYS.theme);
+            }
+            applyTheme();
+
+            // Language Setup
+            if (localStorage.getItem(LOCAL_KEYS.lang)) {
+                currentLang = localStorage.getItem(LOCAL_KEYS.lang);
+            }
+            applyLanguage();
+
+            loadLocalData();
+            renderAllData();
+            await initializeCloudSync();
+
+            // LocalStorage sync fallback (same browser multi-tab)
+            window.addEventListener('storage', (event) => {
+                if (![LOCAL_KEYS.menu, LOCAL_KEYS.sales, LOCAL_KEYS.expenses].includes(event.key)) return;
+                loadLocalData();
+                renderAllData();
+            });
         }
 
         // Apply dark/light colors
@@ -632,7 +852,7 @@
                 root.classList.remove('dark');
                 document.getElementById('theme-icon').textContent = '🌙';
             }
-            localStorage.setItem('rm_theme', currentTheme);
+            localStorage.setItem(LOCAL_KEYS.theme, currentTheme);
         }
 
         function toggleTheme() {
@@ -663,7 +883,7 @@
             renderReports();
             renderExpensesTable();
 
-            localStorage.setItem('rm_lang', currentLang);
+            localStorage.setItem(LOCAL_KEYS.lang, currentLang);
         }
 
         function toggleLanguage() {
@@ -942,7 +1162,7 @@
 
             // Save order
             sales.unshift(order);
-            localStorage.setItem('rm_sales_items', JSON.stringify(sales));
+            persistAndSyncData();
 
             // Setup Print Receipt
             generatePrintReceipt(order);
@@ -993,7 +1213,7 @@
             let changeF = currentLang === 'kh' ? `${Math.round(order.changeDue * EXCHANGE_RATE).toLocaleString()}៛` : `$${order.changeDue.toFixed(2)}`;
 
             printArea.innerHTML = `
-                <div style="font-family: monospace; font-size: 11px; width: 80mm; padding: 10px; color: black; background: white;">
+                <div style="font-family: monospace; font-size: 11px; width: 100%; padding: 8px; color: black; background: white; box-sizing: border-box;">
                     <div style="text-align: center; margin-bottom: 10px;">
                         <h2 style="font-size: 16px; margin: 0; font-weight: bold;">RM HENG RESTO</h2>
                         <p style="margin: 2px 0; font-size: 10px;">WhatsApp: +90878980</p>
@@ -1131,7 +1351,7 @@
             const order = sales.find(s => s.id === id);
             if (order) {
                 order.status = status;
-                localStorage.setItem('rm_sales_items', JSON.stringify(sales));
+                persistAndSyncData();
                 renderKitchenGrid();
                 renderReports();
                 showToast(translations[currentLang].addSuccess);
@@ -1307,7 +1527,7 @@
             };
 
             expenses.unshift(exp);
-            localStorage.setItem('rm_expenses_items', JSON.stringify(expenses));
+            persistAndSyncData();
             
             renderExpensesTable();
             renderDashboard();
@@ -1318,7 +1538,7 @@
         function deleteExpense(id) {
             if (confirm(translations[currentLang].deleteConfirm)) {
                 expenses = expenses.filter(e => e.id !== id);
-                localStorage.setItem('rm_expenses_items', JSON.stringify(expenses));
+                persistAndSyncData();
                 renderExpensesTable();
                 renderDashboard();
                 showToast(translations[currentLang].deleteSuccess);
@@ -1405,7 +1625,7 @@
                 });
             }
 
-            localStorage.setItem('rm_menu_items', JSON.stringify(menuItems));
+            persistAndSyncData();
             renderMenuGrid();
             renderFoodGrid();
             closeMenuModal();
@@ -1429,7 +1649,7 @@
         function deleteMenuItem(id) {
             if (confirm(translations[currentLang].deleteConfirm)) {
                 menuItems = menuItems.filter(m => m.id !== id);
-                localStorage.setItem('rm_menu_items', JSON.stringify(menuItems));
+                persistAndSyncData();
                 renderMenuGrid();
                 renderFoodGrid();
                 showToast(translations[currentLang].deleteSuccess);
@@ -1437,7 +1657,11 @@
         }
 
         // Run application on start
-        window.onload = initApp;
+        window.onload = () => {
+            initApp().catch(() => {
+                setSyncStatus('Init Error', 'error');
+            });
+        };
     </script>
 </body>
 </html>
